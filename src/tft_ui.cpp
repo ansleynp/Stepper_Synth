@@ -148,50 +148,131 @@ static void glyph(int x,int y,char c,uint16_t color,int scale) {
 static void str(int x,int y,const char *s,uint16_t color,int scale=1) {
   for(;*s && x<W-5*scale;s++,x+=7*scale) glyph(x,y,*s,color,scale);
 }
-static void item(int row, int selected,int start, const char *name,const char *val,bool editing) {
-  const int y=68+row*23;
-  if(selected==start+row) {
-    outline(7,y-3,306,22,editing?GREEN:CYAN);
-    str(13,y,editing?"*":">",CYAN);
+static constexpr int ROW_Y = 74, ROW_H = 22, VISIBLE_ROWS = 5;
+
+// Settings list layout: full width, or the left half when a graph is beside it.
+struct ListLayout { int boxW, nameX, valueX; };
+static constexpr ListLayout LIST_FULL = {306, 30, 217};
+static constexpr ListLayout LIST_HALF = {139, 24, 90};
+
+static void item(const ListLayout &l, int row, bool selected, bool editing, bool dim,
+                 const char *name, const char *val) {
+  const int y = ROW_Y + row * ROW_H;
+  if (selected) {
+    outline(7, y - 4, l.boxW, ROW_H - 2, editing ? GREEN : CYAN);
+    str(13, y, editing ? "*" : ">", editing ? GREEN : CYAN);
   }
-  str(30,y,name,WHITE);
-  str(217,y,val,selected==start+row && editing ? GREEN:WHITE);
+  str(l.nameX, y, name, dim ? GRAY : WHITE);
+  str(l.valueX, y, val, dim ? GRAY : selected && editing ? GREEN : WHITE);
 }
-void tftUiDraw(const TftUiState &s) {
-  const int total=4+s.otherCount;
-  int first=0;
-  if(s.selected>=4) first=s.selected-3;
-  if(first>total-5) first=total-5;
-  if(first<0) first=0;
-  char val[32];
-  for(stripeY=0;stripeY<H;stripeY+=STRIPE) {
-    rect(0,stripeY,W,STRIPE,BG);
-    str(12,8,"STEPPER SYNTH",WHITE,2);
-    const char *status=s.recordingState==1?"REC":s.recordingState==2?"PLAY":s.recordingState==3?"PAUSE":s.activeVoices?"ON":"IDLE";
-    str(255,11,status,s.recordingState==1?CYAN:GREEN,1);
-    rect(8,33,304,2,GRAY);
-    str(10,42,first<4?"VOLUME ENVELOPE":"SETTINGS",WHITE);
-    str(245,42,s.editing?"EDIT":"BROWSE",GRAY);
-    for(int row=0;row<5;row++) {
-      int index=first+row;
-      if(index>=total) break;
-      switch(index) {
-        case 0: snprintf(val,sizeof(val),"%d ms",s.attackMs);item(row,s.selected,index,"Attack",val,s.editing);break;
-        case 1: snprintf(val,sizeof(val),"%d ms",s.decayMs);item(row,s.selected,index,"Decay",val,s.editing);break;
-        case 2: snprintf(val,sizeof(val),"%d%%",s.sustainPct);item(row,s.selected,index,"Sustain",val,s.editing);break;
-        case 3: snprintf(val,sizeof(val),"%d ms",s.releaseMs);item(row,s.selected,index,"Release",val,s.editing);break;
-        default: item(row,s.selected,index,s.otherNames[index-4],s.otherValues[index-4],s.editing);break;
-      }
+
+static void line(int x1, int y1, int x2, int y2, uint16_t color) {
+  const int dx = x2 - x1, dy = y2 - y1;
+  const int ax = dx < 0 ? -dx : dx, ay = dy < 0 ? -dy : dy;
+  const int steps = ax > ay ? ax : ay;
+  for (int i = 0; i <= steps; i++)
+    rect(x1 + (steps ? dx * i / steps : 0), y1 + (steps ? dy * i / steps : 0), 2, 2, color);
+}
+
+// ADSR curve. Attack, decay and release share the width in proportion to their
+// times (it rescales to fit); sustain has no time, so it gets a fixed width.
+// The part belonging to the selected setting is highlighted.
+static void envelopeGraph(const TftUiState &s) {
+  static constexpr int X = 152, Y = 70, GW = 161, GH = 112;        // frame
+  static constexpr int LEFT = X + 8, PLOT_W = GW - 18, HOLD_W = 34;
+  static constexpr int TOP = Y + 8, BASE = Y + GH - 20;
+  static const char *const LABELS[4] = {"A", "D", "S", "R"};
+  const bool atMenu = s.level == TFT_LEVEL_MENU;
+
+  const int total = s.attackMs + s.decayMs + s.releaseMs;
+  const int room  = PLOT_W - HOLD_W;
+  const int xA = LEFT + (total > 0 ? room * s.attackMs / total : 0);
+  const int xD = LEFT + (total > 0 ? room * (s.attackMs + s.decayMs) / total : 0);
+  const int xS = xD + HOLD_W;
+  const int xR = xS + (total > 0 ? room * s.releaseMs / total : 0);
+  const int yS = BASE - (BASE - TOP) * s.sustainPct / 100;
+
+  outline(X, Y, GW, GH, GRAY);
+  rect(LEFT, BASE + 2, PLOT_W, 1, GRAY);                           // zero line
+  const int px[5] = {LEFT, xA, xD, xS, xR};
+  const int py[5] = {BASE, TOP, yS, yS, BASE};
+  const uint16_t normal = atMenu ? GRAY : WHITE;
+  const uint16_t active = s.level == TFT_LEVEL_EDIT ? GREEN : CYAN;
+  for (int pass = 0; pass < 2; pass++) {                           // highlighted part on top
+    for (int i = 0; i < 4; i++) {
+      const bool selected = !atMenu && i == s.optionIndex;
+      if (selected != (pass == 1)) continue;
+      line(px[i], py[i], px[i + 1], py[i + 1], selected ? active : normal);
+      if (px[i + 1] - px[i] >= 8)                                  // skip if too narrow to fit
+        str((px[i] + px[i + 1]) / 2 - 3, BASE + 5, LABELS[i], selected ? active : GRAY);
     }
-    rect(8,186,304,2,GRAY);
-    snprintf(val,sizeof(val),"VOICES %d / 3",s.activeVoices);
-    str(12,193,val,WHITE);
-    str(210,193,"REC",GRAY);
-    str(246,193,s.recordingState==1?"ON":s.hasRecording?"SAVED":"EMPTY",GREEN);
-    rect(8,209,304,2,GRAY);
-    str(12,216,s.editing?"Rotate: change value":"Rotate: select parameter",WHITE);
-    str(12,228,s.editing?"Press: finish editing":"Press: edit value",GRAY);
-    window(0,stripeY,W-1,stripeY+STRIPE-1);
-    send(true,(uint8_t*)pixels,W*STRIPE*2);
+  }
+}
+
+void tftUiDraw(const TftUiState &s) {
+  const bool atMenu  = s.level == TFT_LEVEL_MENU;
+  const bool editing = s.level == TFT_LEVEL_EDIT;
+  const int  rows    = s.optionCount + 1;            // settings + "Back"
+  int first = 0;                                      // scroll so the selection is visible
+  if (!atMenu && s.optionIndex >= VISIBLE_ROWS) first = s.optionIndex - VISIBLE_ROWS + 1;
+
+  char title[24];                                     // menu name in capitals
+  int  len = 0;
+  for (const char *c = s.menuName ? s.menuName : ""; *c && len < (int)sizeof(title) - 1; c++)
+    title[len++] = (*c >= 'a' && *c <= 'z') ? *c - 32 : *c;
+  title[len] = 0;
+  char page[24], val[32];
+  snprintf(page, sizeof(page), "%d/%d", s.menuIndex + 1, s.menuCount);
+
+  for (stripeY = 0; stripeY < H; stripeY += STRIPE) {
+    rect(0, stripeY, W, STRIPE, BG);
+    str(12, 8, "STEPPER SYNTH", WHITE, 2);
+    const char *status = s.recordingState == 1 ? "REC" : s.recordingState == 2 ? "PLAY"
+                       : s.recordingState == 3 ? "PAUSE" : s.liveMode == 1 ? "CHORD"
+                       : s.liveMode == 2 ? "IDENT" : s.activeVoices ? "ON" : "IDLE";
+    str(255, 11, status, s.recordingState == 1 ? CYAN : GREEN, 1);
+    rect(8, 33, 304, 2, GRAY);
+
+    // Menu header: filled + arrows while choosing a menu, plain once inside it.
+    if (atMenu) {
+      rect(8, 39, 304, 28, CYAN);
+      str(16, 43, "<", BG, 2);
+      str(292, 43, ">", BG, 2);
+      str((W - len * 14) / 2, 43, title, BG, 2);
+    } else {
+      outline(8, 39, 304, 28, GRAY);
+      str((W - len * 14) / 2, 43, title, WHITE, 2);
+    }
+    str(42, 50, page, atMenu ? BG : GRAY);
+
+    // Settings in this menu (dimmed preview while choosing a menu).
+    const ListLayout &list = s.showEnvelope ? LIST_HALF : LIST_FULL;
+    for (int row = 0; row < VISIBLE_ROWS; row++) {
+      int index = first + row;
+      if (index >= rows) break;
+      bool selected = !atMenu && index == s.optionIndex;
+      if (index == s.optionCount) item(list, row, selected, false, atMenu, "< Back", "");
+      else item(list, row, selected, editing && selected, atMenu, s.optionNames[index], s.optionValues[index]);
+    }
+    if (s.showEnvelope) envelopeGraph(s);
+    if (first > 0)                 str(300, ROW_Y - 4, "^", GRAY);
+    if (first + VISIBLE_ROWS < rows) str(300, ROW_Y + (VISIBLE_ROWS - 1) * ROW_H + 4, "v", GRAY);
+
+    rect(8, 186, 304, 2, GRAY);
+    snprintf(val, sizeof(val), "VOICES %d / %d", s.activeVoices, s.maxVoices);
+    str(12, 193, val, WHITE);
+    str(210, 193, "REC", GRAY);
+    str(246, 193, s.recordingState == 1 ? "ON" : s.hasRecording ? "SAVED" : "EMPTY", GREEN);
+    rect(8, 209, 304, 2, GRAY);
+    const char *hint1 = atMenu ? "Rotate: choose menu"
+                      : editing ? "Rotate: change value" : "Rotate: choose setting";
+    const char *hint2 = atMenu ? "Press: open menu"
+                      : editing ? "Press: done"
+                      : s.optionIndex == s.optionCount ? "Press: back to menus" : "Press: edit value";
+    str(12, 216, hint1, WHITE);
+    str(12, 228, hint2, GRAY);
+
+    window(0, stripeY, W - 1, stripeY + STRIPE - 1);
+    send(true, (uint8_t *)pixels, W * STRIPE * 2);
   }
 }

@@ -12,6 +12,8 @@
  *
  * MIDI IN (5-pin DIN, through an optocoupler) on GPIO16, UART2 @ 31250.
  *   Note On -> start, Note Off (or vel 0) -> stop, CC 120/123 -> all off.
+ *   Note On velocity sets that motor's volume: PWM -> RC filter -> driver VREF
+ *   (M1=GPIO2, M2=GPIO15, M3=GPIO33; see MOTOR VOLUME below).
  *
  * USB serial monitor keyboard (115200):
  *
@@ -24,7 +26,8 @@
  *   n     : voice mode: poly -> mono (motor 1 only) -> unison (all motors, same note)
  *
  * Rotary encoder (A=GPIO12, B=GPIO14, button=GPIO13) settings menu:
- *   turn = choose a setting, click = edit it, turn = change value, click = done
+ *   turn = choose a menu, click = open it, turn = choose a setting, click = edit it,
+ *   turn = change value, click = done ("Back" row = leave the menu)
  *
  * Transport push buttons (pin -> button -> GND, internal pull-ups; pins set in
  * TRANSPORT BUTTONS below). Serial monitor keys 1 / 2 / 3 press the same buttons:
@@ -101,12 +104,36 @@ static constexpr int        BTN_PLAY_PIN   = 26;         // D26: play / pause (l
 static constexpr int        BTN_RESET_PIN  = 27;         // D27: stop playback + rewind
 static constexpr uint32_t   BTN_DEBOUNCE_MS = 30;        // level must be steady this long
 // =====================================================================
+//                     MOTOR VOLUME  (DRV8825 VREF, driven by MIDI velocity)
+// =====================================================================
+// Each pin needs its own RC low-pass filter (e.g. 1k + 1uF) before VREF. VREF_MAX_MV
+// limits only the filtered AVERAGE: unfiltered PWM still peaks at 3.3 V. Disconnect
+// the module's VREF trimpot too, or it will shift the voltage.
+// DRV8825 coil current = VREF / (5 x Rsense): 0.5 V = 1 A with 0.1 ohm resistors.
+// Keep VREF_MAX_MV within the motor's AND the driver's current rating.
+// GPIO2 and GPIO15 are boot strapping pins. GPIO2 must be low or floating to upload
+// (don't pull it up). GPIO15 held low at reset only hides the boot log.
+static constexpr int        VREF_PINS[]   = {2, 15, 33};   // M1, M2, M3
+static constexpr uint32_t   VREF_MIN_MV   = 200;         // softest note (velocity 1)
+static constexpr uint32_t   VREF_MAX_MV   = 700;         // loudest note (velocity 127)
+static constexpr uint32_t   VREF_SUPPLY_MV = 3300;       // PWM high level
+static constexpr uint32_t   VREF_PWM_HZ   = 30000;       // above hearing, easy to filter
+static constexpr uint8_t    KEY_VELOCITY  = 100;         // serial keyboard notes (no velocity)
+static_assert(sizeof(VREF_PINS) / sizeof(VREF_PINS[0]) == NUM_VOICES, "One VREF pin per motor");
+static_assert(VREF_MIN_MV <= VREF_MAX_MV && VREF_MAX_MV <= VREF_SUPPLY_MV, "Bad VREF range");
+// =====================================================================
+static constexpr bool vrefPinsCanOutput() {
+  for (int p : VREF_PINS) if (!GPIO_IS_VALID_OUTPUT_GPIO(p)) return false;
+  return true;
+}
+static_assert(vrefPinsCanOutput(), "VREF pins must be outputs (ESP32 GPIO34-39 are input-only)");
 static constexpr bool pinUsedByMotor(int p) {
   for (int v = 0; v < NUM_VOICES; v++) if (VOICE_PINS[v] == p) return true;
   return false;
 }
 static constexpr int OTHER_PINS[] = {MIDI_RX_PIN, MIDI_TX_PIN, ENC_A_PIN, ENC_B_PIN, ENC_BTN_PIN,
-                                     BTN_RECORD_PIN, BTN_PLAY_PIN, BTN_RESET_PIN};
+                                     BTN_RECORD_PIN, BTN_PLAY_PIN, BTN_RESET_PIN,
+                                     VREF_PINS[0], VREF_PINS[1], VREF_PINS[2]};
 static constexpr bool pinsAreDistinct() {
   constexpr int n = sizeof(OTHER_PINS) / sizeof(OTHER_PINS[0]);
   for (int i = 0; i < n; i++) {
@@ -116,7 +143,7 @@ static constexpr bool pinsAreDistinct() {
   return true;
 }
 static_assert(pinsAreDistinct(),
-              "Two features (motor / MIDI / encoder / buttons) share a GPIO - pick different pins");
+              "Two features (motor / VREF / MIDI / encoder / buttons) share a GPIO - pick different pins");
 static constexpr uart_port_t MIDI_UART    = UART_NUM_2;
 static constexpr uart_port_t CONSOLE_UART = UART_NUM_0;  // USB serial (CP2102)
 static int                  MIDI_CHANNEL  = 0;           // 0 = all channels, 1-16 = only that one (knob-adjustable)
@@ -135,6 +162,8 @@ static constexpr uint32_t MAX_NOTE_MS  = 2000;
 
 // ---------------- state (guarded by stateLock) ----------------
 static SemaphoreHandle_t stateLock;
+static TaskHandle_t lcdTaskHandle = nullptr;
+static void lcdRefresh() { if (lcdTaskHandle) xTaskNotifyGive(lcdTaskHandle); }   // redraw LCD now
 
 static int      octave    = 4;      // 'a' = C4 (middle C)
 static uint32_t noteMs    = 300;    // 0 = sustain
@@ -185,17 +214,60 @@ static void toneInit() {
   }
 }
 
-// ---------------- pitch engine (vibrato) ----------------
+// ---------------- motor volume (VREF PWM) ----------------
+// Uses the high-speed LEDC group, so it never touches the pitch timers (low-speed).
+static constexpr ledc_mode_t      VREF_MODE     = LEDC_HIGH_SPEED_MODE;
+static constexpr ledc_timer_bit_t VREF_RES      = LEDC_TIMER_11_BIT;
+static constexpr uint32_t         VREF_DUTY_TOP = 1u << 11;
+
+// Velocity 1..127 -> VREF_MIN_MV..VREF_MAX_MV (linear). 0 = off.
+static uint32_t velocityToMv(uint8_t velocity) {
+  if (velocity == 0) return 0;
+  if (velocity > 127) velocity = 127;
+  return VREF_MIN_MV + (VREF_MAX_MV - VREF_MIN_MV) * (velocity - 1) / 126;
+}
+
+static void vrefInit() {
+  ledc_timer_config_t t;
+  memset(&t, 0, sizeof(t));
+  t.speed_mode      = VREF_MODE;
+  t.duty_resolution = VREF_RES;
+  t.timer_num       = LEDC_TIMER_0;
+  t.freq_hz         = VREF_PWM_HZ;
+  t.clk_cfg         = LEDC_USE_APB_CLK;
+  ESP_ERROR_CHECK(ledc_timer_config(&t));
+  for (int v = 0; v < NUM_VOICES; v++) {
+    ledc_channel_config_t c;
+    memset(&c, 0, sizeof(c));
+    c.gpio_num   = VREF_PINS[v];
+    c.speed_mode = VREF_MODE;
+    c.channel    = (ledc_channel_t)v;
+    c.timer_sel  = LEDC_TIMER_0;
+    c.duty       = 0;               // no current until a note plays
+    ESP_ERROR_CHECK(ledc_channel_config(&c));
+  }
+}
+
+static void vrefWrite(int v, uint8_t velocity) {
+  uint32_t duty = velocityToMv(velocity) * VREF_DUTY_TOP / VREF_SUPPLY_MV;
+  ledc_set_duty(VREF_MODE, (ledc_channel_t)v, duty);
+  ledc_update_duty(VREF_MODE, (ledc_channel_t)v);
+}
+
+// ---------------- pitch engine (vibrato + volume) ----------------
 // The voice manager only sets each motor's *base* frequency. A 1 ms esp_timer
 // callback is the only thing that touches the LEDC hardware: for every motor
 // it adds that motor's vibrato and writes the timer's fractional divider
 // directly, so pitch changes are smooth instead of rounding to whole Hz.
+// It also sets each motor's VREF from its note's velocity (0 when silent).
 static portMUX_TYPE pitchMux = portMUX_INITIALIZER_UNLOCKED;
 static float   engBaseFreq[NUM_VOICES];   // 0 = silent
 static int64_t engStartUs[NUM_VOICES];    // when the current note started
+static uint8_t engVelocity[NUM_VOICES];   // 0 = VREF off
 
-static void engineSet(int v, float freqHz, int64_t startUs) {
+static void engineSet(int v, float freqHz, int64_t startUs, uint8_t velocity) {
   portENTER_CRITICAL(&pitchMux);
+  engVelocity[v] = velocity;
   engBaseFreq[v] = freqHz;
   engStartUs[v]  = startUs;
   portEXIT_CRITICAL(&pitchMux);
@@ -214,6 +286,7 @@ static void pitchTimerCb(void *) {
   static int64_t  lastStart[NUM_VOICES] = {};
   static float    baseDiv[NUM_VOICES]   = {};   // exact 10.8 divider for the un-bent note
   static uint32_t lastDiv[NUM_VOICES]   = {};
+  static uint8_t  lastVel[NUM_VOICES]   = {};   // vrefInit() starts every VREF at 0
   static bool     first = true;
   if (first) {
     for (int v = 0; v < NUM_VOICES; v++) lastStart[v] = -1;
@@ -226,7 +299,13 @@ static void pitchTimerCb(void *) {
     portENTER_CRITICAL(&pitchMux);
     float   base  = engBaseFreq[v];
     int64_t start = engStartUs[v];
+    uint8_t vel   = engVelocity[v];
     portEXIT_CRITICAL(&pitchMux);
+
+    if (vel != lastVel[v]) {
+      vrefWrite(v, vel);
+      lastVel[v] = vel;
+    }
 
     if (base <= 0.0f) {                         // silence
       if (outputOn[v]) {
@@ -312,41 +391,48 @@ static Voice voices[NUM_VOICES];
 static constexpr int MAX_HELD = 16;
 static uint8_t heldNotes[MAX_HELD];
 static int     heldCount = 0;
+static uint8_t noteVelocity[128];   // latest Note On velocity, for falling back to a held key
 
-static void heldRemove(uint8_t note) {
-  for (int i = 0; i < heldCount; i++) {
-    if (heldNotes[i] == note) {
-      for (int j = i; j + 1 < heldCount; j++) heldNotes[j] = heldNotes[j + 1];
-      heldCount--;
+// Press-ordered note lists (oldest first, at most MAX_HELD).
+static void listRemove(uint8_t *list, int &count, uint8_t note) {
+  for (int i = 0; i < count; i++) {
+    if (list[i] == note) {
+      for (int j = i; j + 1 < count; j++) list[j] = list[j + 1];
+      count--;
       return;
     }
   }
 }
 
-static void heldPush(uint8_t note) {
-  heldRemove(note);
-  if (heldCount == MAX_HELD) {                 // full: forget the oldest
-    for (int j = 0; j + 1 < heldCount; j++) heldNotes[j] = heldNotes[j + 1];
-    heldCount--;
+static void listPush(uint8_t *list, int &count, uint8_t note) {
+  listRemove(list, count, note);
+  if (count == MAX_HELD) {                     // full: forget the oldest
+    for (int j = 0; j + 1 < count; j++) list[j] = list[j + 1];
+    count--;
   }
-  heldNotes[heldCount++] = note;
+  list[count++] = note;
 }
+
+static void heldRemove(uint8_t note) { listRemove(heldNotes, heldCount, note); }
+static void heldPush(uint8_t note)   { listPush(heldNotes, heldCount, note); }
 
 static void voiceStop(int v) {
   voices[v].active = false;
-  engineSet(v, 0.0f, 0);
+  engineSet(v, 0.0f, 0, 0);
 }
 
-static void printStart(const char *tag, uint8_t note, const char *where, bool replaced, uint8_t oldNote) {
+static void printStart(const char *tag, uint8_t note, uint8_t velocity, const char *where, bool replaced, uint8_t oldNote) {
   if (!MIDI_DEBUG) return;
   con_printf("%s %-2s%d (%3d) %8.2f Hz -> %s", tag, NOTE_NAMES[note % 12],
              note / 12 - 1, note, midiToFreq(note), where);
+  con_printf("  vel %d (VREF %lu mV)", velocity, (unsigned long)velocityToMv(velocity));
   if (replaced) con_printf("  (replaced %s%d)", NOTE_NAMES[oldNote % 12], oldNote / 12 - 1);
   con_printf("\r\n");
 }
 
-// Put a note on a specific motor (restarts its pitch + vibrato).
-static void startVoice(int v, uint8_t note, uint32_t holdMs, const char *tag, bool print) {
+// Put a note on a specific motor (restarts its pitch + vibrato) at this velocity.
+static void startVoice(int v, uint8_t note, uint8_t velocity, uint32_t holdMs, const char *tag,
+                       bool print) {
   bool    replaced = voices[v].active && voices[v].note != note;
   uint8_t oldNote  = voices[v].note;
   int64_t now      = esp_timer_get_time();
@@ -354,29 +440,31 @@ static void startVoice(int v, uint8_t note, uint32_t holdMs, const char *tag, bo
   voices[v].note        = note;
   voices[v].startUs     = now;
   voices[v].releaseAtMs = holdMs ? millis() + holdMs : 0;
-  engineSet(v, midiToFreq(note), now);
+  engineSet(v, midiToFreq(note), now, velocity);
   if (print) {
     char where[16];
     snprintf(where, sizeof(where), "M%d", v + 1);
-    printStart(tag, note, where, replaced, oldNote);
+    printStart(tag, note, velocity, where, replaced, oldNote);
   }
 }
 
 // Mono: note on motor 1 only.  Unison: same note on every motor.
 static void startGroup(uint8_t note, uint32_t holdMs, const char *tag) {
+  uint8_t velocity = noteVelocity[note];
   if (VOICE_MODE == 2) {
     bool    replaced = voices[0].active && voices[0].note != note;
     uint8_t oldNote  = voices[0].note;
-    for (int v = 0; v < NUM_VOICES; v++) startVoice(v, note, holdMs, tag, false);
-    printStart(tag, note, "all motors", replaced, oldNote);
+    for (int v = 0; v < NUM_VOICES; v++) startVoice(v, note, velocity, holdMs, tag, false);
+    printStart(tag, note, velocity, "all motors", replaced, oldNote);
   } else {
     for (int v = 1; v < NUM_VOICES; v++) if (voices[v].active) voiceStop(v);
-    startVoice(0, note, holdMs, tag, true);
+    startVoice(0, note, velocity, holdMs, tag, true);
   }
 }
 
 // Start a note. holdMs = 0 holds until voiceOff(); otherwise it stops by itself.
-static void voiceOn(uint8_t note, uint32_t holdMs, const char *tag) {
+static void voiceOn(uint8_t note, uint8_t velocity, uint32_t holdMs, const char *tag) {
+  noteVelocity[note] = velocity;
   if (holdMs == 0) heldPush(note);
 
   if (VOICE_MODE != 0) {          // mono or unison: newest note wins
@@ -398,7 +486,7 @@ static void voiceOn(uint8_t note, uint32_t holdMs, const char *tag) {
     for (int i = 1; i < NUM_VOICES; i++)
       if (voices[i].startUs < voices[v].startUs) v = i;
   }
-  startVoice(v, note, holdMs, tag, true);
+  startVoice(v, note, velocity, holdMs, tag, true);
 }
 
 // A note ended. Poly: that motor goes quiet. Mono/unison: go back to the
@@ -433,11 +521,13 @@ static void voiceOff(uint8_t note, const char *tag) {
 }
 
 static void seqAllNotesOff();   // recorder hook, defined below
+static void liveAllNotesOff();  // live chord hook, defined below
 
 static void allVoicesOff() {
   seqAllNotesOff();
   heldCount = 0;
   for (int v = 0; v < NUM_VOICES; v++) voiceStop(v);
+  liveAllNotesOff();
   if (MIDI_DEBUG) con_printf("ALL MOTORS OFF\r\n");
 }
 
@@ -449,6 +539,129 @@ static void voiceServiceTimedReleases() {
     if (voices[v].active && voices[v].releaseAtMs &&
         (int32_t)(ms - voices[v].releaseAtMs) >= 0)
       voiceRelease(v, "KEY OFF ");
+}
+
+// ---------------- desktop live chords (call with stateLock held) ----------------
+// Driven by the desktop app's "Live Chord Mode" tab (desktop_app/FIRMWARE_INTERFACE.md).
+// The desktop only keeps it on while that tab is open.
+//   LIVE_ORDINARY - normal playing: the default, and whenever the desktop goes away
+//   LIVE_MAP      - "Auto": each MIDI key plays the chord the desktop mapped to it, one
+//                   chord note per motor. The newest held key owns the motors; letting
+//                   go of it falls back to the most recent key still held.
+//   LIVE_IDENTIFY - normal playing, but held keys + sounding notes are reported back.
+enum LiveMode { LIVE_ORDINARY, LIVE_MAP, LIVE_IDENTIFY };
+static const char *const LIVE_MODE_NAMES[] = {"ordinary", "auto chords", "identify"};
+static constexpr int      CHORD_FIRST     = 45;     // A2: first trigger key in the map
+static constexpr int      CHORD_ROWS      = 40;     // A2 .. C6 (84)
+static constexpr int      CHORD_MAX       = 3;      // notes per chord (one per motor)
+static constexpr uint32_t LIVE_TIMEOUT_MS = 5000;   // desktop silent this long -> ordinary
+
+static volatile LiveMode liveMode = LIVE_ORDINARY;
+static uint8_t  chordMap[CHORD_ROWS][CHORD_MAX];
+static uint8_t  chordLen[CHORD_ROWS];               // 0 = no chord for that key
+static uint8_t  liveHeld[MAX_HELD];                 // physical MIDI keys, press order
+static int      liveHeldCount = 0;
+static int      chordRoot     = -1;                 // key that owns the motors (LIVE_MAP)
+static uint32_t liveTouchedMs = 0;                  // last desktop request
+
+static bool chordEligible(int note) {
+  return note >= CHORD_FIRST && note < CHORD_FIRST + CHORD_ROWS && chordLen[note - CHORD_FIRST];
+}
+
+// {"v":1,"event":"voices","root":60,"held":[60],"notes":[60,64,67]}
+static void livePublish() {
+  if (liveMode == LIVE_ORDINARY) return;
+  char buf[200];
+  int  n = snprintf(buf, sizeof(buf), "{\"v\":1,\"event\":\"voices\",\"root\":");
+  n += chordRoot >= 0 ? snprintf(buf + n, sizeof(buf) - n, "%d", chordRoot)
+                      : snprintf(buf + n, sizeof(buf) - n, "null");
+  n += snprintf(buf + n, sizeof(buf) - n, ",\"held\":[");
+  for (int i = 0; i < liveHeldCount; i++)
+    n += snprintf(buf + n, sizeof(buf) - n, "%s%d", i ? "," : "", liveHeld[i]);
+  n += snprintf(buf + n, sizeof(buf) - n, "],\"notes\":[");
+  bool first = true;
+  for (int v = 0; v < NUM_VOICES; v++) {           // sounding notes in motor order
+    if (!voices[v].active) continue;
+    n += snprintf(buf + n, sizeof(buf) - n, "%s%d", first ? "" : ",", voices[v].note);
+    first = false;
+  }
+  n += snprintf(buf + n, sizeof(buf) - n, "]}\n");
+  if (n > 0 && n < (int)sizeof(buf)) uart_write_bytes(CONSOLE_UART, buf, n);
+}
+
+// Put the chord mapped to `root` on the motors (slot i -> motor i), all at the
+// velocity `root` was played with.
+static void chordSound(int root) {
+  chordRoot = root;
+  const uint8_t *row = chordMap[root - CHORD_FIRST];
+  int            len = chordLen[root - CHORD_FIRST];
+  for (int v = 0; v < NUM_VOICES; v++) {
+    if (v < len)               startVoice(v, row[v], noteVelocity[root], 0, "CHORD   ", true);
+    else if (voices[v].active) voiceStop(v);
+  }
+}
+
+static void chordSilence() {
+  chordRoot = -1;
+  for (int v = 0; v < NUM_VOICES; v++) voiceStop(v);
+  if (MIDI_DEBUG) con_printf("CHORD    off\r\n");
+}
+
+static void liveNoteOn(uint8_t note, uint8_t velocity) {
+  noteVelocity[note] = velocity;
+  listPush(liveHeld, liveHeldCount, note);
+  if (liveMode == LIVE_MAP) {
+    if (chordEligible(note)) chordSound(note);     // newest eligible key takes the motors
+  } else {
+    voiceOn(note, velocity, 0, "MIDI ON ");
+  }
+  livePublish();
+}
+
+static void liveNoteOff(uint8_t note) {
+  listRemove(liveHeld, liveHeldCount, note);
+  if (liveMode == LIVE_MAP) {
+    if (note == chordRoot) {                       // fall back to the newest key still held
+      int next = -1;
+      for (int i = liveHeldCount - 1; i >= 0 && next < 0; i--)
+        if (chordEligible(liveHeld[i])) next = liveHeld[i];
+      if (next >= 0) chordSound(next);
+      else           chordSilence();
+    }
+  } else {
+    voiceOff(note, "MIDI OFF");
+  }
+  livePublish();
+}
+
+static void liveAllNotesOff() {
+  liveHeldCount = 0;
+  chordRoot     = -1;
+  livePublish();
+}
+
+// Switch modes. Anything the old mode was sounding is released.
+static void liveSetMode(LiveMode m) {
+  if (m == liveMode) return;                       // a new map applies on the next key
+  for (int v = 0; v < NUM_VOICES; v++) voiceStop(v);
+  heldCount     = 0;
+  liveHeldCount = 0;
+  chordRoot     = -1;
+  liveMode      = m;
+  con_printf("Live chord mode: %s\r\n", LIVE_MODE_NAMES[m]);
+  lcdRefresh();
+}
+
+// The board leaves live mode on its own (desktop gone, record/play pressed):
+// tell the desktop so its tab doesn't think chords are still on.
+static void liveEnd(const char *reason) {
+  if (liveMode == LIVE_ORDINARY) return;
+  liveSetMode(LIVE_ORDINARY);
+  con_printf("Live chord mode off - %s\r\n", reason);
+  char buf[120];
+  int  n = snprintf(buf, sizeof(buf), "{\"v\":1,\"event\":\"mode\",\"mode\":\"ordinary\",\"reason\":\"%s\"}\n",
+                    reason);
+  if (n > 0 && n < (int)sizeof(buf)) uart_write_bytes(CONSOLE_UART, buf, n);
 }
 
 // ---------------- recorder / looper (call with stateLock held) ----------------
@@ -576,7 +789,7 @@ static void recNoteOn(uint8_t note, uint8_t velocity) {
 
 // Serial-keyboard notes stop by themselves after holdMs (0 = held until space).
 static void recKeyNote(uint8_t note, uint32_t holdMs) {
-  recNoteOn(note, 100);
+  recNoteOn(note, KEY_VELOCITY);
   if (seqState != SEQ_RECORDING || holdMs == 0) return;
   uint32_t at = millis() + holdMs;
   for (int i = 0; i < recPendingCount; i++)
@@ -638,6 +851,7 @@ static void seqReset() {
 
 // One press of a transport button (physical, serial key, or desktop app).
 static void seqButton(int button) {
+  if (button != SEQ_BTN_RESET) liveEnd("synth is recording / playing");   // they would fight over the motors
   switch (button) {
     case SEQ_BTN_RECORD:
       if (seqState == SEQ_RECORDING) recStop();
@@ -657,7 +871,7 @@ static void seqButton(int button) {
 
 static void seqFire(const SeqEvent &e) {
   if (e.status == 0x90 && e.velocity) {
-    voiceOn(e.note, 0, "PLAY ON ");
+    voiceOn(e.note, e.velocity, 0, "PLAY ON ");
     bitSet(seqSounding, e.note);
   } else if (bitTest(seqSounding, e.note)) {
     voiceOff(e.note, "PLAY OFF");
@@ -683,10 +897,12 @@ static void seqService() {
 
 // ---------------- MIDI note handling (call with stateLock held) ----------
 static void midiNoteOn(uint8_t note, uint8_t velocity) {
+  if (liveMode != LIVE_ORDINARY) { liveNoteOn(note, velocity); return; }   // desktop chord tab is open
   recNoteOn(note, velocity);
-  voiceOn(note, 0, "MIDI ON ");
+  voiceOn(note, velocity, 0, "MIDI ON ");
 }
 static void midiNoteOff(uint8_t note) {
+  if (liveMode != LIVE_ORDINARY) { liveNoteOff(note); return; }
   recNoteOff(note);
   voiceOff(note, "MIDI OFF");
 }
@@ -800,30 +1016,38 @@ static int keyToSemitone(char c) {
   }
 }
 
+// The knob menu lives further down; these let the help text and serial keys use it.
+static void printSettings();
+static void menuPrint();
+static void menuClick();
+static void menuTurn(int steps);
+
 static void printHelp() {
   con_printf(
       "\r\n=== ESP32 MIDI / Serial Piano - motor voices (ESP-IDF) ===\r\n"
       "    w   e       t   y   u       o   p\r\n"
       "  a   s   d   f   g   h   j   k   l   ;\r\n"
       "  C   D   E   F   G   A   B   C   D   E\r\n"
-      "z/x: octave -/+   -/=: length -/+   space: stop   ?: help\r\n"
+      "z/x: octave -/+   -/=: length -/+   space: stop   ?: help + all settings\r\n"
       "v: vibrato on/off   c: capture next MIDI burst on RX pin   m: send test note out of TX pin\r\n"
       "n: voice mode (poly -> mono -> unison)\r\n"
       "1: record start/stop   2: play/pause (loops)   3: reset (stop + rewind)\r\n"
-      "Knob: turn = choose setting, click = edit, turn = change value, click = done\r\n");
+      "Knob: turn = choose menu, click = open it, turn = choose setting, click = edit,\r\n"
+      "      turn = change value, click = done. 'Back' row (last in each menu) = leave menu\r\n"
+      ",/. : knob turn left/right   / : knob click   (same as the encoder, from the keyboard)\r\n");
   con_printf("Buttons: record=GPIO%d  play/pause=GPIO%d  reset=GPIO%d   take: %d events, %.2f s (%s)\r\n",
              BTN_RECORD_PIN, BTN_PLAY_PIN, BTN_RESET_PIN, seqCount, seqLengthMs / 1000.0,
              SEQ_STATE_NAMES[seqState]);
-  con_printf("Vibrato: %s  rate %.1f Hz  depth +/-%.0f cents  delay %lu ms  fade %lu ms  %s\r\n",
-             VIBRATO_ENABLED ? "ON" : "OFF", VIBRATO_RATE_HZ, VIBRATO_DEPTH_CENTS,
-             (unsigned long)VIBRATO_DELAY_MS, (unsigned long)VIBRATO_FADE_MS,
-             VIBRATO_SHAPE == 1 ? "triangle" : "sine");
   con_printf("Motors:");
   for (int v = 0; v < NUM_VOICES; v++) con_printf("  M%d=GPIO%d", v + 1, VOICE_PINS[v]);
-  if (MIDI_CHANNEL) con_printf("   MIDI in: GPIO%d   MIDI channel: %d\r\n", MIDI_RX_PIN, MIDI_CHANNEL);
-  else              con_printf("   MIDI in: GPIO%d   MIDI channel: all\r\n", MIDI_RX_PIN);
-  if (noteMs) con_printf("Octave: %d   Key length: %lu ms\r\n\r\n", octave, (unsigned long)noteMs);
-  else        con_printf("Octave: %d   Key length: sustain\r\n\r\n", octave);
+  con_printf("   MIDI in: GPIO%d\r\n", MIDI_RX_PIN);
+  con_printf("Volume (VREF):");
+  for (int v = 0; v < NUM_VOICES; v++) con_printf("  M%d=GPIO%d", v + 1, VREF_PINS[v]);
+  con_printf("   velocity 1-127 = %lu-%lu mV\r\n", (unsigned long)VREF_MIN_MV,
+             (unsigned long)VREF_MAX_MV);
+  printSettings();
+  menuPrint();
+  con_printf("\r\n");
 }
 
 // call with stateLock held
@@ -833,7 +1057,7 @@ static void handleKey(char c) {
   if (semi >= 0) {
     int midi = 12 * (octave + 1) + semi;   // C4 = MIDI 60
     recKeyNote((uint8_t)midi, noteMs);
-    voiceOn((uint8_t)midi, noteMs, "KEY     ");   // noteMs 0 = hold until space
+    voiceOn((uint8_t)midi, KEY_VELOCITY, noteMs, "KEY     ");   // noteMs 0 = hold until space
     return;
   }
 
@@ -865,6 +1089,9 @@ static void handleKey(char c) {
     case '?':
       printHelp();
       break;
+    case ',': menuTurn(-1); break;   // knob from the keyboard
+    case '.': menuTurn(+1); break;
+    case '/': menuClick();  break;
     case 'n':
       VOICE_MODE = (VOICE_MODE + 1) % 3;   // poly -> mono -> unison -> poly
       allVoicesOff();
@@ -894,14 +1121,14 @@ static void handleKey(char c) {
       break;
     }
     default:
-      break;                  // ignore \r, \n, etc.
+      return;                 // ignore \r, \n, etc.
   }
+  lcdRefresh();               // a setting may have changed (octave, vibrato, ...)
 }
 
 // ---------------- rotary encoder + button settings menu ----------------
-// Turn: scroll through settings.  Click: start editing that setting.
-// Turn while editing: change the value.  Click again: done editing.
-// (No screen yet, so the menu is shown in the serial monitor.)
+// Menus of settings, shown on the TFT and mirrored in the serial monitor.
+// See MenuLevel below for how turn / click move between the levels.
 
 // --- encoder decoding (GPIO interrupts on A and B, Gray-code state table) ---
 
@@ -991,46 +1218,82 @@ static void transportService() {
     if (debouncedPress(transportButtons[i])) seqButton(i);
 }
 
-// --- the settings list: add a row here to put a new setting on the knob ---
+// --- the settings menus: add a row to a menu below to put a new setting on the knob ---
 enum ParamType { P_BOOL, P_INT, P_U32, P_FLOAT, P_CHOICE };
 struct Param {
   const char        *name;
   ParamType          type;
   void              *ptr;
   float              minV, maxV, step;
-  const char        *unit;
-  const char *const *choices;   // only for P_CHOICE
+  const char        *unit;       // short unit shown after the value (LCD + serial)
+  const char *const *choices;    // only for P_CHOICE
+  const char        *zeroLabel;  // shown instead of 0 (e.g. "all", "sustain"); nullptr = plain 0
+  bool               noEffect;   // true = in the menu but not wired to the hardware yet
 };
+struct Menu {
+  const char  *name;
+  const Param *params;
+  int          count;
+};
+template <int N>
+static constexpr Menu makeMenu(const char *name, const Param (&params)[N]) { return {name, params, N}; }
 
 static const char *const SHAPE_NAMES[] = {"sine", "triangle"};
 
-// UI-only ADSR values until connected to the VREF / envelope engine.
+// Envelope: menu-only for now. The values can be edited but nothing reads them
+// yet - hook them up to the VREF / envelope engine when that hardware exists.
 static uint32_t ADSR_ATTACK_MS  = 100;
 static uint32_t ADSR_DECAY_MS   = 200;
 static int      ADSR_SUSTAIN_PC = 70;
 static uint32_t ADSR_RELEASE_MS = 300;
 
-static const Param PARAMS[] = {
-  {"Attack",           P_U32,    &ADSR_ATTACK_MS,      0,    2000, 10,   "ms",    nullptr},
-  {"Decay",            P_U32,    &ADSR_DECAY_MS,       0,    2000, 10,   "ms",    nullptr},
-  {"Sustain",          P_INT,    &ADSR_SUSTAIN_PC,     0,    100,  5,    "%",     nullptr},
-  {"Release",          P_U32,    &ADSR_RELEASE_MS,     0,    2000, 10,   "ms",    nullptr},
-  {"Voice mode",       P_CHOICE, &VOICE_MODE,          0,    2,    1,    "",      VOICE_MODE_NAMES},
-  {"Unison detune",    P_FLOAT,  &UNISON_DETUNE_CENTS, 0,    50,   1,    "cents", nullptr},
-  {"Vibrato",          P_BOOL,   &VIBRATO_ENABLED,     0,    1,    1,    "",      nullptr},
-  {"Vibrato rate",     P_FLOAT,  &VIBRATO_RATE_HZ,     0.5f, 15,   0.1f, "Hz",    nullptr},
-  {"Vibrato depth",    P_FLOAT,  &VIBRATO_DEPTH_CENTS, 0,    200,  5,    "cents", nullptr},
-  {"Vibrato delay",    P_U32,    &VIBRATO_DELAY_MS,    0,    2000, 25,   "ms",    nullptr},
-  {"Vibrato fade-in",  P_U32,    &VIBRATO_FADE_MS,     0,    2000, 25,   "ms",    nullptr},
-  {"Vibrato shape",    P_CHOICE, &VIBRATO_SHAPE,       0,    1,    1,    "",      SHAPE_NAMES},
-  {"MIDI channel",     P_INT,    &MIDI_CHANNEL,        0,    16,   1,    "(0=all)", nullptr},
-  {"Key octave",       P_INT,    &octave,              MIN_OCTAVE, MAX_OCTAVE, 1, "", nullptr},
-  {"Key note length",  P_U32,    &noteMs,              0,    MAX_NOTE_MS, NOTE_STEP_MS, "ms (0=sustain)", nullptr},
+static const Param ENVELOPE_PARAMS[] = {
+  {"Attack",        P_U32,    &ADSR_ATTACK_MS,      0,    2000, 10,   "ms",    nullptr,          nullptr,   true},
+  {"Decay",         P_U32,    &ADSR_DECAY_MS,       0,    2000, 10,   "ms",    nullptr,          nullptr,   true},
+  {"Sustain",       P_INT,    &ADSR_SUSTAIN_PC,     0,    100,  5,    "%",     nullptr,          nullptr,   true},
+  {"Release",       P_U32,    &ADSR_RELEASE_MS,     0,    2000, 10,   "ms",    nullptr,          nullptr,   true},
 };
-static constexpr int NUM_PARAMS = sizeof(PARAMS) / sizeof(PARAMS[0]);
+static const Param VOICE_PARAMS[] = {
+  {"Mode",          P_CHOICE, &VOICE_MODE,          0,    2,    1,    "",      VOICE_MODE_NAMES, nullptr,   false},
+  {"Unison detune", P_FLOAT,  &UNISON_DETUNE_CENTS, 0,    50,   1,    "cents", nullptr,          nullptr,   false},
+};
+static const Param VIBRATO_PARAMS[] = {
+  {"Enabled",       P_BOOL,   &VIBRATO_ENABLED,     0,    1,    1,    "",      nullptr,          nullptr,   false},
+  {"Rate",          P_FLOAT,  &VIBRATO_RATE_HZ,     0.5f, 15,   0.1f, "Hz",    nullptr,          nullptr,   false},
+  {"Depth",         P_FLOAT,  &VIBRATO_DEPTH_CENTS, 0,    200,  5,    "cents", nullptr,          nullptr,   false},
+  {"Delay",         P_U32,    &VIBRATO_DELAY_MS,    0,    2000, 25,   "ms",    nullptr,          nullptr,   false},
+  {"Fade-in",       P_U32,    &VIBRATO_FADE_MS,     0,    2000, 25,   "ms",    nullptr,          nullptr,   false},
+  {"Shape",         P_CHOICE, &VIBRATO_SHAPE,       0,    1,    1,    "",      SHAPE_NAMES,      nullptr,   false},
+};
+static const Param KEYS_PARAMS[] = {
+  {"MIDI channel",  P_INT,    &MIDI_CHANNEL,        0,    16,   1,    "",      nullptr,          "all",     false},
+  {"Key octave",    P_INT,    &octave,              MIN_OCTAVE, MAX_OCTAVE, 1, "", nullptr,       nullptr,   false},
+  {"Key length",    P_U32,    &noteMs,              0,    MAX_NOTE_MS, NOTE_STEP_MS, "ms", nullptr, "sustain", false},
+};
+static constexpr Menu MENUS[] = {
+  makeMenu("Envelope",    ENVELOPE_PARAMS),
+  makeMenu("Voice",       VOICE_PARAMS),
+  makeMenu("Vibrato",     VIBRATO_PARAMS),
+  makeMenu("Keys & MIDI", KEYS_PARAMS),
+};
+static constexpr int NUM_MENUS = sizeof(MENUS) / sizeof(MENUS[0]);
+static constexpr bool menusFitLcd() {
+  for (int i = 0; i < NUM_MENUS; i++) if (MENUS[i].count > TFT_MAX_OPTIONS) return false;
+  return true;
+}
+static_assert(menusFitLcd(), "A menu has more settings than TFT_MAX_OPTIONS (tft_ui.h)");
 
-static int  menuIndex = 0;
-static bool menuEditing = false;
+// Knob levels:
+//   LVL_MENU   - menu name highlighted. Turn = next menu, click = open it.
+//   LVL_OPTION - inside a menu. Turn = next setting, click = edit it.
+//                The last row is "Back": click it to return to the menu names.
+//   LVL_EDIT   - turn = change the value, click = done.
+enum MenuLevel { LVL_MENU = TFT_LEVEL_MENU, LVL_OPTION = TFT_LEVEL_OPTION, LVL_EDIT = TFT_LEVEL_EDIT };
+static MenuLevel menuLevel   = LVL_MENU;
+static int       menuIndex   = 0;   // which menu
+static int       optionIndex = 0;   // row inside it; == count means the "Back" row
+
+static int wrapIndex(int i, int n) { return ((i % n) + n) % n; }
 
 static void paramAdjust(const Param &p, int steps) {
   switch (p.type) {
@@ -1062,75 +1325,154 @@ static void paramAdjust(const Param &p, int steps) {
   }
 }
 
-static void paramPrint(int i) {
-  const Param &p = PARAMS[i];
-  char val[24];
+// Value + unit as text. Used by both the LCD and the serial monitor so they always match.
+static void paramFormat(const Param &p, char *buf, size_t n) {
+  bool zero = false;
   switch (p.type) {
-    case P_BOOL:   snprintf(val, sizeof(val), "%s", *(bool *)p.ptr ? "ON" : "OFF"); break;
-    case P_INT:    snprintf(val, sizeof(val), "%d", *(int *)p.ptr); break;
-    case P_U32:    snprintf(val, sizeof(val), "%lu", (unsigned long)*(uint32_t *)p.ptr); break;
-    case P_FLOAT:  snprintf(val, sizeof(val), p.step < 1 ? "%.1f" : "%.0f", *(float *)p.ptr); break;
-    case P_CHOICE: snprintf(val, sizeof(val), "%s", p.choices[*(int *)p.ptr]); break;
+    case P_BOOL:   snprintf(buf, n, "%s", *(bool *)p.ptr ? "ON" : "OFF"); return;
+    case P_CHOICE: snprintf(buf, n, "%s", p.choices[*(int *)p.ptr]);       return;
+    case P_INT: {
+      int v = *(int *)p.ptr;
+      zero = v == 0;
+      snprintf(buf, n, "%d", v);
+      break;
+    }
+    case P_U32: {
+      uint32_t v = *(uint32_t *)p.ptr;
+      zero = v == 0;
+      snprintf(buf, n, "%lu", (unsigned long)v);
+      break;
+    }
+    case P_FLOAT: {
+      float v = *(float *)p.ptr;
+      zero = v == 0.0f;
+      snprintf(buf, n, p.step < 1 ? "%.1f" : "%.0f", v);
+      break;
+    }
   }
-  con_printf("%s %d/%d  %-16s %s %s\r\n", menuEditing ? "[EDIT]" : "  >   ",
-             i + 1, NUM_PARAMS, p.name, val, p.unit);
+  if (zero && p.zeroLabel) { snprintf(buf, n, "%s", p.zeroLabel); return; }
+  if (p.unit[0]) {
+    size_t len = strlen(buf);
+    snprintf(buf + len, n - len, "%s%s", strcmp(p.unit, "%") ? " " : "", p.unit);
+  }
+}
+
+// Print one whole menu with its values (serial version of the LCD list).
+static void menuList(int mi) {
+  const Menu &m = MENUS[mi];
+  con_printf("  [%s]\r\n", m.name);
+  for (int i = 0; i < m.count; i++) {
+    char val[24];
+    paramFormat(m.params[i], val, sizeof(val));
+    con_printf("    %-14s %-10s%s\r\n", m.params[i].name, val,
+               m.params[i].noEffect ? "  (no effect yet)" : "");
+  }
+}
+
+static void printSettings() {
+  con_printf("Settings:\r\n");
+  for (int i = 0; i < NUM_MENUS; i++) menuList(i);
+}
+
+// Print the current knob position (serial version of the LCD highlight).
+static void menuPrint() {
+  const Menu &m = MENUS[menuIndex];
+  if (menuLevel == LVL_MENU) {
+    con_printf("MENU %d/%d  < %s >   (turn: next menu, click: open)\r\n",
+               menuIndex + 1, NUM_MENUS, m.name);
+    return;
+  }
+  if (optionIndex == m.count) {
+    con_printf("  >    %s > Back   (click: back to menus)\r\n", m.name);
+    return;
+  }
+  const Param &p = m.params[optionIndex];
+  char val[24];
+  paramFormat(p, val, sizeof(val));
+  con_printf("%s %s > %d/%d  %-14s %s%s\r\n", menuLevel == LVL_EDIT ? "[EDIT]" : "  >   ",
+             m.name, optionIndex + 1, m.count, p.name, val, p.noEffect ? "   (no effect yet)" : "");
+}
+
+// call with stateLock held
+static void menuClick() {
+  const Menu &m = MENUS[menuIndex];
+  switch (menuLevel) {
+    case LVL_MENU:
+      menuLevel   = LVL_OPTION;
+      optionIndex = 0;
+      menuList(menuIndex);
+      break;
+    case LVL_OPTION:
+      menuLevel = optionIndex == m.count ? LVL_MENU : LVL_EDIT;
+      break;
+    case LVL_EDIT:
+      menuLevel = LVL_OPTION;
+      break;
+  }
+  menuPrint();
+  lcdRefresh();
+}
+
+// call with stateLock held
+static void menuTurn(int steps) {
+  const Menu &m = MENUS[menuIndex];
+  switch (menuLevel) {
+    case LVL_MENU:
+      menuIndex = wrapIndex(menuIndex + steps, NUM_MENUS);
+      break;
+    case LVL_OPTION:
+      optionIndex = wrapIndex(optionIndex + steps, m.count + 1);   // + the "Back" row
+      break;
+    case LVL_EDIT: {
+      int oldMode = VOICE_MODE;
+      paramAdjust(m.params[optionIndex], steps);
+      if (VOICE_MODE != oldMode) allVoicesOff();   // don't leave notes stuck on other motors
+      break;
+    }
+  }
+  menuPrint();
+  lcdRefresh();
 }
 
 // Call regularly (every ~10 ms) with stateLock held.
 static void knobService() {
-  if (buttonPressed()) {
-    menuEditing = !menuEditing;
-    paramPrint(menuIndex);
-  }
+  if (buttonPressed()) menuClick();
   int steps = encReadDetents();
-  if (steps == 0) return;
-  if (menuEditing) {
-    int oldMode = VOICE_MODE;
-    paramAdjust(PARAMS[menuIndex], steps);
-    if (VOICE_MODE != oldMode) allVoicesOff();   // don't leave notes stuck on other motors
-  } else {
-    menuIndex = ((menuIndex + steps) % NUM_PARAMS + NUM_PARAMS) % NUM_PARAMS;  // wrap around
-  }
-  paramPrint(menuIndex);
+  if (steps) menuTurn(steps);
 }
 
 // Separate task: draw snapshots without holding the audio/sequencer mutex
-// during SPI transfers. Encoder remains handled by the existing knobService().
+// during SPI transfers. Redraws right away when lcdRefresh() is called, and
+// every 250 ms anyway (voice count, transport state, serial key changes).
 static void lcdTask(void *) {
-  TftUiState ui = {};
+  static TftUiState ui;
   for (;;) {
+    memset(&ui, 0, sizeof(ui));
     xSemaphoreTake(stateLock, portMAX_DELAY);
-    ui.selected = menuIndex;
-    ui.editing = menuEditing;
-    ui.activeVoices = 0;
-    for (int i=0;i<NUM_VOICES;i++) if (voices[i].active) ui.activeVoices++;
-    ui.recordingState = (int)seqState;
-    ui.hasRecording = seqLengthMs > 0;
-    ui.attackMs = (int)ADSR_ATTACK_MS;
-    ui.decayMs = (int)ADSR_DECAY_MS;
-    ui.sustainPct = ADSR_SUSTAIN_PC;
-    ui.releaseMs = (int)ADSR_RELEASE_MS;
-    ui.otherCount = NUM_PARAMS - 4;
-    if (ui.otherCount > 16) ui.otherCount = 16;
-    for (int i=0;i<ui.otherCount;i++) {
-      const Param &p = PARAMS[i+4];
-      ui.otherNames[i] = p.name;
-      switch (p.type) {
-        case P_BOOL:
-          snprintf(ui.otherValues[i],sizeof(ui.otherValues[i]),"%s",*(bool*)p.ptr?"ON":"OFF"); break;
-        case P_INT:
-          snprintf(ui.otherValues[i],sizeof(ui.otherValues[i]),"%d",*(int*)p.ptr); break;
-        case P_U32:
-          snprintf(ui.otherValues[i],sizeof(ui.otherValues[i]),"%lu",(unsigned long)*(uint32_t*)p.ptr); break;
-        case P_FLOAT:
-          snprintf(ui.otherValues[i],sizeof(ui.otherValues[i]),"%.1f",*(float*)p.ptr); break;
-        case P_CHOICE:
-          snprintf(ui.otherValues[i],sizeof(ui.otherValues[i]),"%s",p.choices[*(int*)p.ptr]); break;
-      }
+    const Menu &m  = MENUS[menuIndex];
+    ui.level       = menuLevel;
+    ui.menuIndex   = menuIndex;
+    ui.menuCount   = NUM_MENUS;
+    ui.menuName    = m.name;
+    ui.optionIndex = optionIndex;
+    ui.optionCount = m.count;
+    for (int i = 0; i < m.count; i++) {
+      ui.optionNames[i] = m.params[i].name;
+      paramFormat(m.params[i], ui.optionValues[i], sizeof(ui.optionValues[i]));
     }
+    for (int i = 0; i < NUM_VOICES; i++) if (voices[i].active) ui.activeVoices++;
+    ui.maxVoices      = NUM_VOICES;
+    ui.recordingState = (int)seqState;
+    ui.hasRecording   = seqLengthMs > 0;
+    ui.liveMode       = liveMode;
+    ui.showEnvelope   = m.params == ENVELOPE_PARAMS;
+    ui.attackMs       = (int)ADSR_ATTACK_MS;
+    ui.decayMs        = (int)ADSR_DECAY_MS;
+    ui.sustainPct     = ADSR_SUSTAIN_PC;
+    ui.releaseMs      = (int)ADSR_RELEASE_MS;
     xSemaphoreGive(stateLock);
     tftUiDraw(ui);
-    vTaskDelay(pdMS_TO_TICKS(200));
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(250));
   }
 }
 
@@ -1426,6 +1768,43 @@ static void replyError(const char *id, const char *error) {
   if (n > 0 && n < (int)sizeof(replyBuf)) uart_write_bytes(CONSOLE_UART, replyBuf, n);
 }
 
+// set_map: {"first":45,"rows":[[45,48,52],[46],...]} - 40 rows of 1 or 3 notes.
+static const char *chordMapParse(const char *line, uint8_t map[][CHORD_MAX], uint8_t *len) {
+  long first = 0;
+  if (!jsonInt(line, "first", &first) || first != CHORD_FIRST) return "first must be 45 (A2)";
+  const char *p = jsonFind(line, "rows");
+  if (!p || *p != '[') return "Missing rows";
+  p++;
+  for (int r = 0; r < CHORD_ROWS; r++) {
+    while (*p == ' ') p++;
+    if (r) {
+      if (*p != ',') return "Expected 40 chord rows";
+      p++;
+      while (*p == ' ') p++;
+    }
+    if (*p != '[') return "Each chord row must be a list";
+    p++;
+    int n = 0;
+    for (;;) {
+      char *end;
+      long  x = strtol(p, &end, 10);
+      if (end == p || x < 0 || x > 127) return "Bad note number in chord map";
+      if (n == CHORD_MAX) return "A chord row has more than 3 notes";
+      map[r][n++] = (uint8_t)x;
+      p = end;
+      while (*p == ' ') p++;
+      if (*p == ',') { p++; continue; }
+      if (*p == ']') { p++; break; }
+      return "Bad chord row";
+    }
+    if (n != 1 && n != 3) return "Each chord row needs 1 or 3 notes";
+    len[r] = (uint8_t)n;
+  }
+  while (*p == ' ') p++;
+  if (*p != ']') return "Expected exactly 40 chord rows";
+  return nullptr;
+}
+
 static bool takeMatches(const char *line, const char *expected) {
   char take[12];
   return expected[0] && jsonStr(line, "take", take, sizeof(take)) && strcmp(take, expected) == 0;
@@ -1436,13 +1815,17 @@ static void handleRequest(const char *line) {
   long v = 0;
   if (!jsonInt(line, "v", &v) || v != 1 || !jsonStr(line, "id", id, sizeof(id))) return;  // not ours
   if (!jsonStr(line, "op", op, sizeof(op))) { replyError(id, "Missing op"); return; }
-  char fields[96];
+  char fields[112];
+  liveTouchedMs = millis();                      // any request keeps live chord mode alive
 
   if (strcmp(op, "hello") == 0) {
     xferDropRead();
     xferDropWrite();
+    xSemaphoreTake(stateLock, portMAX_DELAY);
+    liveSetMode(LIVE_ORDINARY);                  // every desktop session starts ordinary
+    xSemaphoreGive(stateLock);
     snprintf(fields, sizeof(fields),
-             ",\"caps\":[\"midi_file\",\"transport\"],\"max_events\":%d,\"max_file\":%u",
+             ",\"caps\":[\"midi_file\",\"transport\",\"chords\"],\"max_events\":%d,\"max_file\":%u",
              SEQ_MAX_EVENTS, (unsigned)SEQ_MAX_FILE);
     replyOk(id, fields);
     xSemaphoreTake(stateLock, portMAX_DELAY);
@@ -1451,6 +1834,39 @@ static void handleRequest(const char *line) {
     return;
   }
   if (strcmp(op, "ping") == 0) { replyOk(id); return; }
+
+  if (strcmp(op, "ordinary") == 0) {
+    xSemaphoreTake(stateLock, portMAX_DELAY);
+    liveSetMode(LIVE_ORDINARY);
+    xSemaphoreGive(stateLock);
+    replyOk(id);
+    return;
+  }
+  bool isMap = strcmp(op, "set_map") == 0;
+  if (isMap || strcmp(op, "identify") == 0) {
+    static uint8_t newMap[CHORD_ROWS][CHORD_MAX];
+    static uint8_t newLen[CHORD_ROWS];
+    const char *err = isMap ? chordMapParse(line, newMap, newLen) : nullptr;
+    if (!err) {
+      xSemaphoreTake(stateLock, portMAX_DELAY);
+      if (seqState == SEQ_RECORDING || seqState == SEQ_PLAYING) {
+        err = "Stop recording / playback first";
+      } else {
+        if (isMap) {                             // replace the whole map at once
+          memcpy(chordMap, newMap, sizeof(chordMap));
+          memcpy(chordLen, newLen, sizeof(chordLen));
+        }
+        liveSetMode(isMap ? LIVE_MAP : LIVE_IDENTIFY);
+      }
+      xSemaphoreGive(stateLock);
+    }
+    if (err) { replyError(id, err); return; }
+    replyOk(id);
+    xSemaphoreTake(stateLock, portMAX_DELAY);
+    livePublish();                               // status follows the ACK
+    xSemaphoreGive(stateLock);
+    return;
+  }
 
   int button = strcmp(op, "record") == 0 ? SEQ_BTN_RECORD
              : strcmp(op, "play") == 0   ? SEQ_BTN_PLAY
@@ -1687,6 +2103,12 @@ static void consoleTask(void *) {
       }
     }
 
+    if (liveMode != LIVE_ORDINARY && millis() - liveTouchedMs > LIVE_TIMEOUT_MS) {
+      xSemaphoreTake(stateLock, portMAX_DELAY);
+      liveEnd("desktop app stopped responding");
+      xSemaphoreGive(stateLock);
+    }
+
     if ((readSnap || writeBuf) && millis() - xferTouchedMs > XFER_TIMEOUT_MS) {
       xferDropRead();              // desktop went away mid-transfer
       xferDropWrite();
@@ -1703,6 +2125,7 @@ static void consoleTask(void *) {
 
 // ---------------- entry point ----------------
 extern "C" void app_main(void) {
+  vrefInit();                     // first: hold every motor's VREF at 0 V
   stateLock = xSemaphoreCreateMutex();
 
   // Console UART0 (already running at 115200 from boot; just add a driver for RX)
@@ -1740,7 +2163,7 @@ extern "C" void app_main(void) {
   xTaskCreate(midiTask,    "midi",    4096, nullptr, 10, nullptr);
   xTaskCreate(seqTask,     "seq",     4096, nullptr, 8,  &seqTaskHandle);
   xTaskCreate(consoleTask, "console", 6144, nullptr, 5,  nullptr);
-  xTaskCreate(lcdTask,     "lcd",     4096, nullptr, 3,  nullptr);
+  xTaskCreate(lcdTask,     "lcd",     4096, nullptr, 3,  &lcdTaskHandle);
 
   esp_timer_create_args_t args;
   memset(&args, 0, sizeof(args));

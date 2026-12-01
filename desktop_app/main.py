@@ -51,6 +51,8 @@ class Studio:
         self.pending = None
         self.board_mode = "ordinary"
         self.live = None
+        self.tab = "chord"
+        self.resume = None      # chord mode to turn back on when returning to its tab
         self.selected = 60
         self.held = set()
         self.transport = None   # last transport event from the board
@@ -105,11 +107,29 @@ class Studio:
         self.ports.pack(side="right")
 
     def page(self, tag):
+        self.tab = tag
         self.chords.pack_forget()
         self.records.pack_forget()
         (self.chords if tag == "chord" else self.records).pack(fill="both", expand=True)
         for name, w in self.nav.items():
             w.configure(bg=LIME if name == tag else INK, fg=INK if name == tag else PAPER)
+        self.sync_live()
+
+    def sync_live(self):
+        """Chord mode is only on while the Live Chord Mode tab is showing: leaving the tab
+        returns the synth to ordinary play, coming back turns the last chord mode on again."""
+        if not self.link or self.busy:
+            return  # called again from poll() once the current request finishes
+        if self.tab != "chord" and self.board_mode != "ordinary":
+            self.resume = ("map", self.active) if self.board_mode == "map" else ("identify", None)
+            self.job("ordinary")
+        elif self.tab == "chord" and self.board_mode == "ordinary" and self.resume:
+            kind, settings = self.resume
+            self.resume = None
+            if kind == "identify":
+                self.job("identify")
+            elif settings:
+                self.send_map(settings)
 
     def chord_page(self):
         row = tk.Frame(self.chords, bg=BG)
@@ -505,7 +525,7 @@ class Studio:
         self.limits = {}
         self.transport = None
         self.busy = False
-        self.active = self.pending = self.live = None
+        self.active = self.pending = self.live = self.resume = None
         self.board_mode = "ordinary"
         self.indicator.configure(text="Offline")
         self.connect_btn.configure(text="Connect")
@@ -524,8 +544,11 @@ class Studio:
         if self.mode.get()=="Identify":
             self.job("identify")
             return
-        self.pending = (self.key.get(),self.scale.get(),self.family.get())
-        mapping = [chord(n,*self.pending).notes for n in range(LOW,HIGH+1)]
+        self.send_map((self.key.get(),self.scale.get(),self.family.get()))
+
+    def send_map(self, settings):
+        self.pending = settings
+        mapping = [chord(n,*settings).notes for n in range(LOW,HIGH+1)]
         self.job("map", dict(first=LOW, rows=mapping))
 
     def poll(self):
@@ -550,6 +573,14 @@ class Studio:
                     self.live = result
                     self.render()
                 continue
+            if op=="event" and result.get("event")=="mode":
+                # The synth left chord mode on its own (record/play pressed, link timeout).
+                if result.get("mode")=="ordinary" and self.board_mode!="ordinary":
+                    self.board_mode, self.active, self.live, self.resume = "ordinary", None, None, None
+                    self.status.configure(text=f"Chord mode ended on the synth · {result.get('reason','')}")
+                    self.render()
+                    self.controls()
+                continue
             if op=="event":
                 continue  # unknown event type from newer firmware
             self.busy = False
@@ -572,7 +603,9 @@ class Studio:
                 self.active = self.pending if op=="map" else None
                 self.live = None if op=="ordinary" else {"notes":[]}
                 self.status.configure(text={"map":"Auto active · " + " / ".join(self.active or ()),
-                    "identify":"Identify active","ordinary":"Ordinary keyboard play restored"}[op])
+                    "identify":"Identify active",
+                    "ordinary":"Chord mode paused · it turns back on when you return to Live Chord Mode"
+                               if self.resume else "Ordinary keyboard play restored"}[op])
                 self.render()
             elif op=="save":
                 self.save_take(result)
@@ -582,6 +615,7 @@ class Studio:
             elif op in ("record","play","reset"):
                 self.status.configure(text="Synth acknowledged " + op)
             self.controls()
+            self.sync_live()
         self.root.after(80,self.poll)
 
     def save_take(self, data):
@@ -595,6 +629,11 @@ class Studio:
         self.local(lambda: files.save_bytes(data, dest))
 
     def close(self):
+        if self.link and self.board_mode != "ordinary":
+            self.link.jobs.put(("ordinary", None))  # don't leave the synth in chord mode
+            self.board_mode = "ordinary"
+            self.root.after(400, self.close)
+            return
         self.audio.close()
         if self.link:
             self.link.stop_event.set()

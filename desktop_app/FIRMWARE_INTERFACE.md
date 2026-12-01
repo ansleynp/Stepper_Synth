@@ -47,7 +47,7 @@ The desktop transfer limit is 256 KiB. The board should enforce its actual remai
 
 ## Transport (looper)
 
-Implemented by `src/main.cpp`, which advertises caps `["midi_file","transport"]` plus `max_events` (note on/off events the take can hold) and `max_file` (largest accepted .mid in bytes) in the hello reply. It does not implement the live-chord requests.
+Implemented by `src/main.cpp`, which advertises caps `["midi_file","transport","chords"]` plus `max_events` (note on/off events the take can hold) and `max_file` (largest accepted .mid in bytes) in the hello reply.
 
 | Request | Board behavior |
 | --- | --- |
@@ -71,3 +71,17 @@ Board details:
 - Files written by the board are format 0, one track, 480 ticks per beat at 480000 µs per beat, so 1 tick = 1 ms. End of Track marks the loop length.
 - The board reads format 0 (or single-track format 1) files with any PPQ and tempo changes, keeping only note on/off. The desktop converts other files to that form before uploading (`midi_files.board_bytes`).
 - The desktop opens the port with DTR and RTS released so the dev board's auto-reset circuit does not reboot the ESP32 and wipe the take.
+
+## Live chords on the board
+
+`src/main.cpp` implements the live-chord requests above for MIDI IN notes:
+
+- The desktop keeps chord mode on only while the Live Chord Mode tab is open. Switching tabs sends `ordinary`; returning re-sends the last `set_map` / `identify`. Closing the app sends `ordinary`.
+- Auto (`set_map`): keys A2-C6 play their mapped chord, slot i on motor i. Other keys are tracked as held but are silent. Sustain pedal is not handled yet.
+- `set_map` / `identify` are refused while recording or playing back. Pressing Record or Play (button, key or desktop) while chord mode is on, or 5 s without desktop traffic, returns the board to ordinary mode and publishes:
+
+```json
+{"v":1,"event":"mode","mode":"ordinary","reason":"synth is recording / playing"}
+```
+
+- The LCD status shows CHORD (Auto) or IDENT (Identify) while it is on.
